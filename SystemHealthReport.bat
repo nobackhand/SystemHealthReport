@@ -239,6 +239,33 @@ function Show-Menu {
     }
 }
 
+# Reads events of the last 30 days. Returns $null when the log could not be read,
+# so that "could not look" is never reported as "nothing found".
+function Get-RecentEvents {
+    param([hashtable]$Filter)
+    $Filter['StartTime'] = (Get-Date).AddDays(-30)
+    try { return ,@(Get-WinEvent -FilterHashtable $Filter -MaxEvents 100 -ErrorAction Stop) }
+    catch {
+        if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { return ,@() }
+        return $null
+    }
+}
+
+# $true = healthy, $false = Windows reports a problem, $null = not known
+# (common for USB sticks and some RAID or virtual disks).
+function Get-DiskState {
+    param($Disk)
+    # The number behind the status is the same in every display language.
+    $code = $null
+    try { $code = $Disk.CimInstanceProperties['HealthStatus'].Value } catch {}
+    if ($null -eq $code) { $code = "$($Disk.HealthStatus)" }
+    switch ("$code") {
+        { $_ -in '0', 'Healthy' }              { return $true }
+        { $_ -in '1', '2', 'Warning', 'Unhealthy' } { return $false }
+    }
+    return $null
+}
+
 function IsEnabled([string]$key) { return $global:sections[$key].Enabled }
 
 # ============================================================
@@ -299,8 +326,11 @@ function Run-StabilityAndBSOD {
     # -- Stability Score --
     try {
         $metrics = Get-CimInstance -ClassName Win32_ReliabilityStabilityMetrics -ErrorAction SilentlyContinue |
-            Sort-Object TimeGenerated -Descending | Select-Object -First 7
+            Sort-Object TimeGenerated -Descending
         if ($metrics) {
+            # Windows stores one value per hour, so pick the week by date.
+            $weekAgo = @($metrics)[0].TimeGenerated.AddDays(-7)
+            $metrics = @($metrics | Where-Object { $_.TimeGenerated -ge $weekAgo })
             $current = $metrics[0].SystemStabilityIndex
             $currentRound = [math]::Round($current, 1)
             $scoreColor = if ($current -ge 8) { [ConsoleColor]::Green }
@@ -334,22 +364,27 @@ function Run-StabilityAndBSOD {
 
     # -- Blue Screens / Bugchecks --
     try {
-        $bugchecks = Get-WinEvent -FilterHashtable @{
+        $bugchecks = Get-RecentEvents @{
             LogName='System'; ProviderName='Microsoft-Windows-WER-SystemErrorReporting'; Id=1001
-        } -MaxEvents 10 -ErrorAction SilentlyContinue
-
-        $kp41 = Get-WinEvent -FilterHashtable @{
+        }
+        $kp41 = Get-RecentEvents @{
             LogName='System'; ProviderName='Microsoft-Windows-Kernel-Power'; Id=41
-        } -MaxEvents 10 -ErrorAction SilentlyContinue
+        }
+        if ($null -eq $bugchecks -or $null -eq $kp41) { throw 'the System event log could not be read' }
 
-        $bsodCount = 0
+        # One blue screen also leaves a Kernel-Power 41 entry at the next start: count it once.
+        $kp41 = @($kp41 | Where-Object {
+            $t = $_.TimeCreated
+            -not ($bugchecks | Where-Object { [math]::Abs(($_.TimeCreated - $t).TotalMinutes) -le 10 })
+        })
+        $bsodCount = $bugchecks.Count + $kp41.Count
         if ($bugchecks) {
             Write-Both "  BugCheck (BSOD) events found:" -Color Red
             foreach ($evt in ($bugchecks | Select-Object -First 5)) {
-                $bsodCount++
                 $date = $evt.TimeCreated.ToString("yyyy-MM-dd HH:mm")
                 $code = "Unknown"; $name = ""
-                if ($evt.Message -match 'bugcheck was: (0x[0-9A-Fa-f]+)') {
+                # The first event field holds the code in every display language.
+                if ("$(@($evt.Properties)[0].Value)" -match '(0x[0-9A-Fa-f]+)') {
                     $code = $Matches[1].ToLower()
                     $codeNorm = "0x" + $code.Substring(2).PadLeft(8, '0')
                     if ($bugcheckNames.ContainsKey($codeNorm)) { $name = $bugcheckNames[$codeNorm] }
@@ -363,17 +398,16 @@ function Run-StabilityAndBSOD {
             Write-Both "" -Color Gray
             Write-Both "  Kernel-Power 41 (unexpected shutdown/power loss):" -Color Yellow
             foreach ($evt in ($kp41 | Select-Object -First 5)) {
-                $bsodCount++
                 Write-Both "    $($evt.TimeCreated.ToString('yyyy-MM-dd HH:mm'))  Unexpected power loss / kernel crash" -Color Yellow
             }
         }
         if ($bsodCount -eq 0) {
-            Write-Both "  No blue screens or unexpected power events found." -Color Green
+            Write-Both "  No blue screens or unexpected power events in the last 30 days." -Color Green
         }
 
         $global:gradeData['bsodCount'] = $bsodCount
         if ($bsodCount -gt 0) {
-            $global:recommendations += @{ Severity='Warning'; Text="$bsodCount blue screen/power events detected. Update drivers (especially GPU/chipset) and run 'verifier /standard /all' to identify faulty drivers." }
+            $global:recommendations += @{ Severity='Warning'; Text="$bsodCount blue screen or power loss event(s) in the last 30 days. Install pending Windows and driver updates, especially for graphics and chipset. If it keeps happening, search for the stop code shown above." }
         }
     } catch { Write-Both "  Could not query bugcheck events: $_" -Color Yellow }
 }
@@ -468,14 +502,21 @@ function Run-BootAndShutdown {
 
         if ($lastBoot) {
             $preBoot = $allEvents | Where-Object { $_.TimeCreated -lt $lastBoot.TimeCreated } | Select-Object -First 5
+            $sawClean = $false
             foreach ($evt in $preBoot) {
+                # 6006 only says "clean"; the 1074 just before it says which kind.
+                if ($sawClean -and $evt.Id -ne 1074) { break }
                 if ($evt.Id -eq 1074) {
-                    $shutdownType = if ($evt.Message -match 'restart') { "Clean restart" } else { "Clean shutdown" }
+                    # Windows translates this field; other languages get the neutral wording.
+                    $kind = "$(@($evt.Properties)[4].Value)"
+                    $shutdownType = if ($kind -match 'restart') { "Clean restart" }
+                                    elseif ($kind -match 'shutdown|power off') { "Clean shutdown" }
+                                    else { "Clean shutdown or restart" }
                     $shutdownColor = [ConsoleColor]::Green; break
                 }
                 elseif ($evt.Id -eq 6008) { $shutdownType = "UNEXPECTED (dirty/crash)"; $shutdownColor = [ConsoleColor]::Red; break }
                 elseif ($evt.Id -eq 41)   { $shutdownType = "CRASH / POWER LOSS"; $shutdownColor = [ConsoleColor]::Red; break }
-                elseif ($evt.Id -eq 6006) { $shutdownType = "Clean shutdown"; $shutdownColor = [ConsoleColor]::Green; break }
+                elseif ($evt.Id -eq 6006) { $shutdownType = "Clean shutdown or restart"; $shutdownColor = [ConsoleColor]::Green; $sawClean = $true }
                 elseif ($evt.Id -eq 42)   { $shutdownType = "Sleep / Hibernate"; $shutdownColor = [ConsoleColor]::Cyan; break }
             }
         }
@@ -502,27 +543,24 @@ function Run-BootAndShutdown {
 function Run-Crashes {
     Write-Header "APPLICATION CRASHES & HANGS"
     try {
-        $crashes = Get-WinEvent -FilterHashtable @{
-            LogName='Application'; Id=1000
-        } -MaxEvents 15 -ErrorAction SilentlyContinue
+        # Other programs use the numbers 1000 and 1002 too, so ask for the source by name.
+        $crashes = Get-RecentEvents @{ LogName='Application'; ProviderName='Application Error'; Id=1000 }
+        $hangs = Get-RecentEvents @{ LogName='Application'; ProviderName='Application Hang'; Id=1002 }
+        if ($null -eq $crashes -or $null -eq $hangs) { throw 'the Application event log could not be read' }
 
-        $hangs = Get-WinEvent -FilterHashtable @{
-            LogName='Application'; Id=1002
-        } -MaxEvents 10 -ErrorAction SilentlyContinue
-
-        $crashCount = if ($crashes) { $crashes.Count } else { 0 }
-        $hangCount = if ($hangs) { $hangs.Count } else { 0 }
+        $crashCount = $crashes.Count
+        $hangCount = $hangs.Count
         $totalCrashes = $crashCount + $hangCount
 
         $totalColor = if ($totalCrashes -eq 0) { [ConsoleColor]::Green }
                       elseif ($totalCrashes -le 5) { [ConsoleColor]::Yellow }
                       else { [ConsoleColor]::Red }
-        Write-KV "Recent Crashes" "$crashCount" -ValueColor $totalColor
-        Write-KV "Recent Hangs" "$hangCount" -ValueColor $totalColor
+        Write-KV "Crashes (30 days)" "$crashCount" -ValueColor $totalColor
+        Write-KV "Hangs (30 days)" "$hangCount" -ValueColor $totalColor
 
         $global:gradeData['crashCount'] = $totalCrashes
         if ($totalCrashes -gt 5) {
-            $global:recommendations += @{ Severity='Warning'; Text="$totalCrashes application crashes/hangs detected. Check for driver and software updates, and review crash logs in Event Viewer." }
+            $global:recommendations += @{ Severity='Warning'; Text="$totalCrashes application crashes/hangs in the last 30 days. Check for driver and software updates, and review crash logs in Event Viewer." }
         }
 
         if ($crashes) {
@@ -560,7 +598,7 @@ function Run-Crashes {
         }
 
         if ($crashCount -eq 0 -and $hangCount -eq 0) {
-            Write-Both "  No application crashes or hangs found." -Color Green
+            Write-Both "  No application crashes or hangs in the last 30 days." -Color Green
         }
     } catch { Write-Both "  Could not retrieve crash data: $_" -Color Yellow }
 }
@@ -610,15 +648,16 @@ function Run-Memory {
 function Run-Disk {
     Write-Header "DISK HEALTH"
     try {
-        $allHealthy = $true
-        $maxUsedPct = 0
+        $diskStates = @()
+        $maxUsedPct = $null
 
         $physDisks = Get-PhysicalDisk -ErrorAction SilentlyContinue
         if ($physDisks) {
             Write-Both "  Physical Disks:" -Color Gray
             foreach ($d in $physDisks) {
-                $healthColor = if ($d.HealthStatus -eq 'Healthy') { [ConsoleColor]::Green } else { [ConsoleColor]::Red }
-                if ($d.HealthStatus -ne 'Healthy') { $allHealthy = $false }
+                $state = Get-DiskState $d
+                $healthColor = if ($null -eq $state) { [ConsoleColor]::Gray } elseif ($state) { [ConsoleColor]::Green } else { [ConsoleColor]::Red }
+                if ($null -ne $state) { $diskStates += $state }
                 $type = if ($d.MediaType) { $d.MediaType } else { "Unknown" }
                 $sizeGB = [math]::Round($d.Size / 1GB, 0)
                 $line = "    $($d.FriendlyName)  |  $type  |  ${sizeGB} GB  |  $($d.HealthStatus)"
@@ -626,7 +665,7 @@ function Run-Disk {
                     $rel = $d | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
                     if ($rel) {
                         $temp = $rel.Temperature
-                        if ($null -ne $temp) { $line += "  |  ${temp}C" }
+                        if ($temp -gt 0) { $line += "  |  ${temp}C" }
                         $wear = $rel.Wear
                         if ($null -ne $wear) { $line += "  |  Wear: ${wear}%" }
                     }
@@ -635,14 +674,17 @@ function Run-Disk {
             }
         }
 
-        $global:gradeData['diskHealthy'] = $allHealthy
-        if (-not $allHealthy) {
+        if ($diskStates.Count -gt 0) { $global:gradeData['diskHealthy'] = ($diskStates -notcontains $false) }
+        if ($diskStates -contains $false) {
             $global:recommendations += @{ Severity='Critical'; Text="One or more disks report unhealthy status. Back up your data immediately and consider replacing the affected disk." }
         }
 
         Write-Both "" -Color Gray
         Write-Both "  Volumes:" -Color Gray
-        $volumes = Get-Volume | Where-Object { $_.DriveLetter -and $_.Size -gt 0 } | Sort-Object DriveLetter
+        $volumes = Get-Volume | Where-Object {
+            # A disc or mounted ISO is always 100% full, which is not a problem.
+            $_.DriveLetter -and $_.Size -gt 0 -and $_.DriveType -ne 'CD-ROM' -and $_.FileSystem -notin 'CDFS', 'UDF'
+        } | Sort-Object DriveLetter
         foreach ($v in $volumes) {
             $volTotalGB = [math]::Round($v.Size / 1GB, 1)
             $volFreeGB  = [math]::Round($v.SizeRemaining / 1GB, 1)
@@ -656,7 +698,7 @@ function Run-Disk {
             Write-Both "    $(Get-ProgressBar $usedPct)" -Color $volColor
         }
 
-        $global:gradeData['diskMaxPct'] = $maxUsedPct
+        if ($null -ne $maxUsedPct) { $global:gradeData['diskMaxPct'] = $maxUsedPct }
         if ($maxUsedPct -ge 90) {
             $global:recommendations += @{ Severity='Warning'; Text="A volume is $maxUsedPct% full. Run Disk Cleanup or remove unnecessary files to free space." }
         }
@@ -668,9 +710,8 @@ function Run-Network {
     Write-Header "NETWORK ADAPTERS"
     try {
         $adapters = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Not Present' }
-        $global:gradeData['networkOk'] = $true
         if ($adapters) {
-            $anyUp = ($adapters | Where-Object { $_.Status -eq 'Up' }).Count -gt 0
+            $anyUp = @($adapters | Where-Object { $_.Status -eq 'Up' }).Count -gt 0
             $global:gradeData['networkOk'] = $anyUp
             foreach ($a in $adapters) {
                 $statusColor = if ($a.Status -eq 'Up') { [ConsoleColor]::Green }
@@ -679,7 +720,7 @@ function Run-Network {
                 $speed = if ($a.LinkSpeed) { $a.LinkSpeed } else { "N/A" }
                 Write-KV "  $($a.Name)" "$($a.Status)  |  $speed  |  $($a.InterfaceDescription)" -ValueColor $statusColor
 
-                if ($a.Status -ne 'Up') {
+                if (-not $anyUp) {
                     $global:recommendations += @{ Severity='Info'; Text="Network adapter '$($a.Name)' is $($a.Status). Check cable or Wi-Fi connection if this adapter should be active." }
                 }
             }
@@ -704,9 +745,11 @@ function Run-SilentCollectors {
             $xmlSettings.XmlResolver = $null
             $reader = [System.Xml.XmlReader]::Create($xmlPath, $xmlSettings)
             $xmlData = New-Object System.Xml.XmlDocument
-            $xmlData.Load($reader)
-            $reader.Close()
-            Remove-Item $xmlPath -Force -ErrorAction SilentlyContinue
+            try { $xmlData.Load($reader) }
+            finally {
+                $reader.Close()
+                Remove-Item $xmlPath -Force -ErrorAction SilentlyContinue
+            }
 
             $ns = @{ss='http://schemas.microsoft.com/sleepstudy/2012'}
             $sessions = Select-Xml -Xml $xmlData -Namespace $ns -XPath '//ss:OsStateInstance[@Type="Sleep"]'
@@ -720,8 +763,9 @@ function Run-SilentCollectors {
                     $durMin = [math]::Round($durUs / 1000000 / 60, 1)
                     if ($durMin -lt 10) { continue }
                     $records = $node.CustomData.OSStateCustomData.OSStateRecord
-                    $hwDrips = 0
+                    $hwDrips = $null
                     foreach ($r in $records) { if ($r.Name -eq 'HW DRIPS Time') { $hwDrips = [long]$r.Value } }
+                    if ($null -eq $hwDrips) { continue }   # not reported by this hardware
                     $hwValues += [math]::Round(($hwDrips / $durUs) * 100, 1)
                 }
                 if ($hwValues.Count -gt 0) {
@@ -737,21 +781,22 @@ function Run-SilentCollectors {
 
     # -- Windows Updates --
     try {
-        $updateFails = Get-WinEvent -FilterHashtable @{
+        $updateFails = Get-RecentEvents @{
             LogName='System'; ProviderName='Microsoft-Windows-WindowsUpdateClient'; Level=2,3
-        } -MaxEvents 15 -ErrorAction SilentlyContinue
-        $failCount = if ($updateFails) { $updateFails.Count } else { 0 }
+        }
+        if ($null -eq $updateFails) { throw 'the System event log could not be read' }
+        $failCount = $updateFails.Count
         $global:gradeData['updateFailures'] = $failCount
         if ($failCount -gt 0) {
-            $global:recommendations += @{ Severity='Info'; Text="$failCount update failure(s) found. Run Windows Update Troubleshooter: Settings > System > Troubleshoot > Windows Update." }
+            $global:recommendations += @{ Severity='Info'; Text="$failCount update failure(s) in the last 30 days. Run Windows Update Troubleshooter: Settings > System > Troubleshoot > Windows Update." }
         }
     } catch {}
 
     # -- GPU --
     try {
         $gpus = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue
-        $global:gradeData['gpuOk'] = $true
         if ($gpus) {
+            $global:gradeData['gpuOk'] = $true
             foreach ($g in $gpus) {
                 if ($g.Status -ne 'OK') {
                     $global:gradeData['gpuOk'] = $false
@@ -768,8 +813,9 @@ function Run-SilentCollectors {
             try {
                 $static = Get-CimInstance -Namespace root/WMI -ClassName BatteryStaticData -ErrorAction Stop
                 $full = Get-CimInstance -Namespace root/WMI -ClassName BatteryFullChargedCapacity -ErrorAction Stop
-                if ($static -and $full -and $static.DesignedCapacity -gt 0) {
-                    $wearPct = [math]::Round((1 - $full.FullChargedCapacity / $static.DesignedCapacity) * 100, 1)
+                if ($static -and $full -and $static.DesignedCapacity -gt 0 -and $full.FullChargedCapacity -gt 0) {
+                    # A new battery can hold a little more than its rating: that is 0% wear.
+                    $wearPct = [math]::Max(0, [math]::Round((1 - $full.FullChargedCapacity / $static.DesignedCapacity) * 100, 1))
                     $global:gradeData['batteryWear'] = $wearPct
                     if ($wearPct -ge 80) {
                         $global:recommendations += @{ Severity='Critical'; Text="Battery is severely degraded ($wearPct% wear). Replace battery." }
@@ -786,49 +832,64 @@ function Run-SilentCollectors {
 # Health Grade Calculator
 # ============================================================
 
+# Only what was really measured counts. The points are scaled to 100, and with
+# less than half of them measured there is no grade at all.
 function Get-HealthGrade {
-    $score = 0
+    $data = $global:gradeData
+    $earned = 0; $possible = 0; $checks = 0
 
-    # BSODs: 0->+25, 1-2->+15, 3+->0
-    $bsods = if ($global:gradeData.ContainsKey('bsodCount')) { $global:gradeData['bsodCount'] } else { 0 }
-    if ($bsods -eq 0) { $score += 25 }
-    elseif ($bsods -le 2) { $score += 15 }
-
-    # Disk health: all healthy->+20, any not->0
-    $diskOk = if ($global:gradeData.ContainsKey('diskHealthy')) { $global:gradeData['diskHealthy'] } else { $true }
-    if ($diskOk) { $score += 20 }
-
+    # Blue screens and power loss: 0->25, 1-2->15, 3+->0
+    if ($data.ContainsKey('bsodCount')) {
+        $checks++; $possible += 25
+        if ($data['bsodCount'] -eq 0) { $earned += 25 } elseif ($data['bsodCount'] -le 2) { $earned += 15 }
+    }
+    # Disk health: all healthy->20, any not->0
+    if ($data.ContainsKey('diskHealthy')) {
+        $checks++; $possible += 20
+        if ($data['diskHealthy']) { $earned += 20 }
+    }
     # Stability: score/10 * 15
-    $stab = if ($global:gradeData.ContainsKey('stability')) { $global:gradeData['stability'] } else { 10 }
-    $score += [math]::Round(($stab / 10) * 15, 0)
+    if ($data.ContainsKey('stability')) {
+        $checks++; $possible += 15
+        $earned += [math]::Round(($data['stability'] / 10) * 15, 0)
+    }
+    # Memory usage: <70%->10, <90%->5, else 0
+    if ($data.ContainsKey('memoryPct')) {
+        $checks++; $possible += 10
+        if ($data['memoryPct'] -lt 70) { $earned += 10 } elseif ($data['memoryPct'] -lt 90) { $earned += 5 }
+    }
+    # Boot time: <60s->10, <120s->5, else 0
+    if ($data.ContainsKey('bootTimeSec')) {
+        $checks++; $possible += 10
+        if ($data['bootTimeSec'] -lt 60) { $earned += 10 } elseif ($data['bootTimeSec'] -lt 120) { $earned += 5 }
+    }
+    # Crashes: 0->10, 1-5->5, else 0
+    if ($data.ContainsKey('crashCount')) {
+        $checks++; $possible += 10
+        if ($data['crashCount'] -eq 0) { $earned += 10 } elseif ($data['crashCount'] -le 5) { $earned += 5 }
+    }
+    # Update failures: 0->10, else 3
+    if ($data.ContainsKey('updateFailures')) {
+        $checks++; $possible += 10
+        if ($data['updateFailures'] -eq 0) { $earned += 10 } else { $earned += 3 }
+    }
 
-    # Memory usage: <70%->+10, <90%->+5, else 0
-    $mem = if ($global:gradeData.ContainsKey('memoryPct')) { $global:gradeData['memoryPct'] } else { 50 }
-    if ($mem -lt 70) { $score += 10 }
-    elseif ($mem -lt 90) { $score += 5 }
+    if ($possible -lt 50) {
+        return @{ Grade = '?'; Text = "too little measured, $checks of 7 checks" }
+    }
 
-    # Boot time: <60s->+10, <120s->+5, else 0
-    $boot = if ($global:gradeData.ContainsKey('bootTimeSec')) { $global:gradeData['bootTimeSec'] } else { 30 }
-    if ($boot -lt 60) { $score += 10 }
-    elseif ($boot -lt 120) { $score += 5 }
-
-    # Crashes: 0->+10, 1-5->+5, else 0
-    $cr = if ($global:gradeData.ContainsKey('crashCount')) { $global:gradeData['crashCount'] } else { 0 }
-    if ($cr -eq 0) { $score += 10 }
-    elseif ($cr -le 5) { $score += 5 }
-
-    # Update failures: 0->+10, else +3
-    $uf = if ($global:gradeData.ContainsKey('updateFailures')) { $global:gradeData['updateFailures'] } else { 0 }
-    if ($uf -eq 0) { $score += 10 }
-    else { $score += 3 }
-
+    $score = [int][math]::Round(100 * $earned / $possible, 0)
+    # A disk that reports a problem outweighs everything else: never better than D.
+    if ($data.ContainsKey('diskHealthy') -and -not $data['diskHealthy']) { $score = [math]::Min($score, 59) }
     $grade = if ($score -ge 90) { 'A' }
              elseif ($score -ge 75) { 'B' }
              elseif ($score -ge 60) { 'C' }
              elseif ($score -ge 40) { 'D' }
              else { 'F' }
 
-    return @{ Score = $score; Grade = $grade }
+    $text = "$score/100"
+    if ($checks -lt 7) { $text += ", $checks of 7 checks" }
+    return @{ Grade = $grade; Text = $text }
 }
 
 function Get-MiniBar {
@@ -839,7 +900,7 @@ function Get-MiniBar {
 }
 
 function Show-Scorecard {
-    param([string]$Grade, [int]$Score)
+    param([string]$Grade, [string]$ScoreText)
 
     $gradeColor = switch ($Grade) {
         'A' { [ConsoleColor]::Green }
@@ -852,7 +913,7 @@ function Show-Scorecard {
 
     Write-Both "" -Color Cyan
     Write-Both "========================================================" -Color Cyan
-    Write-Both "    SYSTEM HEALTH SCORECARD          Grade: $Grade ($Score/100)" -Color $gradeColor
+    Write-Both "    SYSTEM HEALTH SCORECARD          Grade: $Grade ($ScoreText)" -Color $gradeColor
     Write-Both "========================================================" -Color Cyan
 
     # Build scorecard rows from gradeData
@@ -868,10 +929,12 @@ function Show-Scorecard {
     }
 
     # BSODs
-    $bsods = if ($global:gradeData.ContainsKey('bsodCount')) { $global:gradeData['bsodCount'] } else { 0 }
-    $bsodStatus = if ($bsods -eq 0) { 'OK' } elseif ($bsods -le 2) { 'WARN' } else { 'FAIL' }
-    $bsodPct = if ($bsods -eq 0) { 100 } elseif ($bsods -le 2) { 60 } else { 10 }
-    $rows += @{ Name='BSODs'; Value="$bsods"; Pct=$bsodPct; Status=$bsodStatus }
+    if ($global:gradeData.ContainsKey('bsodCount')) {
+        $bsods = $global:gradeData['bsodCount']
+        $bsodStatus = if ($bsods -eq 0) { 'OK' } elseif ($bsods -le 2) { 'WARN' } else { 'FAIL' }
+        $bsodPct = if ($bsods -eq 0) { 100 } elseif ($bsods -le 2) { 60 } else { 10 }
+        $rows += @{ Name='BSOD/Power'; Value="$bsods"; Pct=$bsodPct; Status=$bsodStatus }
+    }
 
     # Boot Time
     $boot = if ($global:gradeData.ContainsKey('bootTimeSec')) { $global:gradeData['bootTimeSec'] } else { $null }
@@ -890,9 +953,11 @@ function Show-Scorecard {
     }
 
     # Disk Health
-    $diskOk = if ($global:gradeData.ContainsKey('diskHealthy')) { $global:gradeData['diskHealthy'] } else { $true }
-    $diskStatus = if ($diskOk) { 'OK' } else { 'FAIL' }
-    $rows += @{ Name='Disk Health'; Value=$(if ($diskOk) { 'Healthy' } else { 'UNHEALTHY' }); Pct=$(if ($diskOk) { 100 } else { 0 }); Status=$diskStatus }
+    if ($global:gradeData.ContainsKey('diskHealthy')) {
+        $diskOk = $global:gradeData['diskHealthy']
+        $diskStatus = if ($diskOk) { 'OK' } else { 'FAIL' }
+        $rows += @{ Name='Disk Health'; Value=$(if ($diskOk) { 'Healthy' } else { 'UNHEALTHY' }); Pct=$(if ($diskOk) { 100 } else { 0 }); Status=$diskStatus }
+    }
 
     # Disk Space
     $diskPct = if ($global:gradeData.ContainsKey('diskMaxPct')) { $global:gradeData['diskMaxPct'] } else { $null }
@@ -902,23 +967,31 @@ function Show-Scorecard {
     }
 
     # Crashes
-    $crashes = if ($global:gradeData.ContainsKey('crashCount')) { $global:gradeData['crashCount'] } else { 0 }
-    $crashStatus = if ($crashes -eq 0) { 'OK' } elseif ($crashes -le 5) { 'WARN' } else { 'FAIL' }
-    $crashPct = if ($crashes -eq 0) { 100 } elseif ($crashes -le 5) { 60 } else { 10 }
-    $rows += @{ Name='Crashes'; Value="$crashes"; Pct=$crashPct; Status=$crashStatus }
+    if ($global:gradeData.ContainsKey('crashCount')) {
+        $crashes = $global:gradeData['crashCount']
+        $crashStatus = if ($crashes -eq 0) { 'OK' } elseif ($crashes -le 5) { 'WARN' } else { 'FAIL' }
+        $crashPct = if ($crashes -eq 0) { 100 } elseif ($crashes -le 5) { 60 } else { 10 }
+        $rows += @{ Name='Crashes'; Value="$crashes"; Pct=$crashPct; Status=$crashStatus }
+    }
 
     # Updates
-    $uf = if ($global:gradeData.ContainsKey('updateFailures')) { $global:gradeData['updateFailures'] } else { 0 }
-    $ufStatus = if ($uf -eq 0) { 'OK' } elseif ($uf -lt 5) { 'WARN' } else { 'FAIL' }
-    $rows += @{ Name='Updates'; Value=$(if ($uf -eq 0) { 'OK' } else { "$uf failures" }); Pct=$(if ($uf -eq 0) { 100 } else { 40 }); Status=$ufStatus }
+    if ($global:gradeData.ContainsKey('updateFailures')) {
+        $uf = $global:gradeData['updateFailures']
+        $ufStatus = if ($uf -eq 0) { 'OK' } elseif ($uf -lt 5) { 'WARN' } else { 'FAIL' }
+        $rows += @{ Name='Updates'; Value=$(if ($uf -eq 0) { 'OK' } else { "$uf failures" }); Pct=$(if ($uf -eq 0) { 100 } else { 40 }); Status=$ufStatus }
+    }
 
     # Network
-    $netOk = if ($global:gradeData.ContainsKey('networkOk')) { $global:gradeData['networkOk'] } else { $true }
-    $rows += @{ Name='Network'; Value=$(if ($netOk) { 'Connected' } else { 'DOWN' }); Pct=$(if ($netOk) { 100 } else { 0 }); Status=$(if ($netOk) { 'OK' } else { 'FAIL' }) }
+    if ($global:gradeData.ContainsKey('networkOk')) {
+        $netOk = $global:gradeData['networkOk']
+        $rows += @{ Name='Network'; Value=$(if ($netOk) { 'Connected' } else { 'DOWN' }); Pct=$(if ($netOk) { 100 } else { 0 }); Status=$(if ($netOk) { 'OK' } else { 'FAIL' }) }
+    }
 
     # GPU
-    $gpuOk = if ($global:gradeData.ContainsKey('gpuOk')) { $global:gradeData['gpuOk'] } else { $true }
-    $rows += @{ Name='GPU'; Value=$(if ($gpuOk) { 'OK' } else { 'Issue' }); Pct=$(if ($gpuOk) { 100 } else { 30 }); Status=$(if ($gpuOk) { 'OK' } else { 'WARN' }) }
+    if ($global:gradeData.ContainsKey('gpuOk')) {
+        $gpuOk = $global:gradeData['gpuOk']
+        $rows += @{ Name='GPU'; Value=$(if ($gpuOk) { 'OK' } else { 'Issue' }); Pct=$(if ($gpuOk) { 100 } else { 30 }); Status=$(if ($gpuOk) { 'OK' } else { 'WARN' }) }
+    }
 
     # Sleep DRIPS
     $drips = if ($global:gradeData.ContainsKey('sleepDrips')) { $global:gradeData['sleepDrips'] } else { $null }
@@ -966,8 +1039,8 @@ function Save-History {
         bootTimeSec  = if ($global:gradeData.ContainsKey('bootTimeSec')) { $global:gradeData['bootTimeSec'] } else { $null }
         memoryPct    = if ($global:gradeData.ContainsKey('memoryPct')) { $global:gradeData['memoryPct'] } else { $null }
         diskMaxPct   = if ($global:gradeData.ContainsKey('diskMaxPct')) { $global:gradeData['diskMaxPct'] } else { $null }
-        bsodCount    = if ($global:gradeData.ContainsKey('bsodCount')) { $global:gradeData['bsodCount'] } else { 0 }
-        crashCount   = if ($global:gradeData.ContainsKey('crashCount')) { $global:gradeData['crashCount'] } else { 0 }
+        bsodCount    = if ($global:gradeData.ContainsKey('bsodCount')) { $global:gradeData['bsodCount'] } else { $null }
+        crashCount   = if ($global:gradeData.ContainsKey('crashCount')) { $global:gradeData['crashCount'] } else { $null }
         grade        = $Grade
     }
 
@@ -1013,7 +1086,7 @@ function Show-Trending {
         @{ Name='Boot Time';  Curr=$curr.bootTimeSec; Prev=$prev.bootTimeSec; LowerBetter=$true; Unit='s' }
         @{ Name='Memory Use'; Curr=$curr.memoryPct;   Prev=$prev.memoryPct;   LowerBetter=$true; Unit='%' }
         @{ Name='Disk Use';   Curr=$curr.diskMaxPct;  Prev=$prev.diskMaxPct;  LowerBetter=$true; Unit='%' }
-        @{ Name='BSODs';      Curr=$curr.bsodCount;   Prev=$prev.bsodCount;   LowerBetter=$true }
+        @{ Name='BSOD/Power'; Curr=$curr.bsodCount;   Prev=$prev.bsodCount;   LowerBetter=$true }
         @{ Name='Crashes';    Curr=$curr.crashCount;  Prev=$prev.crashCount;  LowerBetter=$true }
     )
 
@@ -1096,7 +1169,7 @@ function Show-Recommendations {
 # ============================================================
 
 function Generate-HtmlReport {
-    param([string]$Grade, [int]$Score, [double]$ElapsedSec, [int]$SectionCount)
+    param([string]$Grade, [string]$ScoreText, [double]$ElapsedSec, [int]$SectionCount)
 
     $gradeColor = switch ($Grade) {
         'A' { '#22c55e' }
@@ -1111,7 +1184,7 @@ function Generate-HtmlReport {
     $scorecardRows = @()
     $scFields = @(
         @{ Key='stability'; Name='Stability'; Fmt={ param($v) "$([math]::Round($v,1))/10" }; PctFn={ param($v) $v*10 }; StatusFn={ param($v) if($v -ge 8){'OK'}elseif($v -ge 5){'WARN'}else{'FAIL'} } }
-        @{ Key='bsodCount'; Name='BSODs'; Fmt={ param($v) "$v" }; PctFn={ param($v) if($v -eq 0){100}elseif($v -le 2){60}else{10} }; StatusFn={ param($v) if($v -eq 0){'OK'}elseif($v -le 2){'WARN'}else{'FAIL'} } }
+        @{ Key='bsodCount'; Name='BSOD/Power'; Fmt={ param($v) "$v" }; PctFn={ param($v) if($v -eq 0){100}elseif($v -le 2){60}else{10} }; StatusFn={ param($v) if($v -eq 0){'OK'}elseif($v -le 2){'WARN'}else{'FAIL'} } }
         @{ Key='bootTimeSec'; Name='Boot Time'; Fmt={ param($v) "${v}s" }; PctFn={ param($v) [math]::Max(0,[math]::Min(100,100-($v/1.8))) }; StatusFn={ param($v) if($v -lt 60){'OK'}elseif($v -lt 120){'WARN'}else{'FAIL'} } }
         @{ Key='memoryPct'; Name='Memory'; Fmt={ param($v) "$v% used" }; PctFn={ param($v) 100-$v }; StatusFn={ param($v) if($v -lt 70){'OK'}elseif($v -lt 90){'WARN'}else{'FAIL'} } }
         @{ Key='diskHealthy'; Name='Disk Health'; Fmt={ param($v) if($v){'Healthy'}else{'UNHEALTHY'} }; PctFn={ param($v) if($v){100}else{0} }; StatusFn={ param($v) if($v){'OK'}else{'FAIL'} } }
@@ -1227,7 +1300,7 @@ function Generate-HtmlReport {
     <h1>WINDOWS SYSTEM HEALTH REPORT</h1>
     <div class="date">Generated: $reportDateStr</div>
     <div class="grade-badge" style="background: $gradeColor;">$Grade</div>
-    <div class="grade-score">Score: $Score / 100</div>
+    <div class="grade-score">Score: $ScoreText</div>
   </div>
 
   <div class="scorecard">
@@ -1314,15 +1387,15 @@ Run-SilentCollectors
 # Calculate health grade
 $gradeResult = Get-HealthGrade
 $healthGrade = $gradeResult.Grade
-$healthScore = $gradeResult.Score
+$healthScoreText = $gradeResult.Text
 
-Show-Scorecard -Grade $healthGrade -Score $healthScore
+Show-Scorecard -Grade $healthGrade -ScoreText $healthScoreText
 
 # Show recommendations
 Show-Recommendations
 
 # Historical trending
-$history = Save-History -Grade $healthGrade
+$history = @(Save-History -Grade $healthGrade)
 Show-Trending -History $history
 
 # Footer
@@ -1359,7 +1432,7 @@ try {
 
 # Generate and save HTML report
 try {
-    $htmlOutput = Generate-HtmlReport -Grade $healthGrade -Score $healthScore -ElapsedSec $elapsed -SectionCount $enabledCount
+    $htmlOutput = Generate-HtmlReport -Grade $healthGrade -ScoreText $healthScoreText -ElapsedSec $elapsed -SectionCount $enabledCount
     $htmlOutput | Set-Content -Path $htmlReportFile -Encoding UTF8
     try {
         $acl = Get-Acl $htmlReportFile
