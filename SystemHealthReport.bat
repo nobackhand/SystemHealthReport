@@ -3,13 +3,23 @@
 set "SHR_SCRIPT_DIR=%~dp0"
 set "SHR_SCRIPT_PATH=%~f0"
 set "SHR_ARGS=%*"
-net session >nul 2>&1
+rem Windows programs are started by full path, so that a file with the same
+rem name lying next to this one is never run instead.
+set "SHR_SYS=%SystemRoot%\System32"
+set "SHR_PS=%SHR_SYS%\WindowsPowerShell\v1.0\powershell.exe"
+"%SHR_SYS%\fltmc.exe" >nul 2>&1
 if %errorlevel% neq 0 (
     echo Requesting administrator privileges...
-    powershell -Command "Start-Process cmd -ArgumentList '/c',('\"'+$env:SHR_SCRIPT_PATH+'\" '+$env:SHR_ARGS) -Verb RunAs"
+    "%SHR_PS%" -NoProfile -Command "$q=[string][char]34; try { Start-Process -FilePath ($env:SHR_SYS+'\cmd.exe') -ArgumentList ('/d /c '+$q+$q+$env:SHR_SCRIPT_PATH+$q+' '+$env:SHR_ARGS+$q) -Verb RunAs -ErrorAction Stop } catch { exit 1 }"
+    if errorlevel 1 (
+        echo.
+        echo The report needs administrator rights and did not get them.
+        echo Nothing was checked and nothing was saved.
+        pause
+    )
     exit /b
 )
-powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((Get-Content -LiteralPath $env:SHR_SCRIPT_PATH -Raw))) $env:SHR_ARGS"
+"%SHR_PS%" -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((Get-Content -LiteralPath $env:SHR_SCRIPT_PATH -Raw))) $env:SHR_ARGS"
 pause
 exit /b
 #>
@@ -21,6 +31,8 @@ exit /b
 param([Parameter(ValueFromRemainingArguments=$true)][string[]]$ScriptArgs)
 
 $ErrorActionPreference = 'Continue'
+# Load only the modules that ship with Windows PowerShell, not ones from a user folder.
+$env:PSModulePath = Join-Path $PSHOME 'Modules'
 $global:report = [System.Text.StringBuilder]::new()
 $global:htmlContent = [System.Text.StringBuilder]::new()
 $global:recommendations = @()
@@ -31,8 +43,9 @@ $global:enabledTotal = 0
 
 $scriptDir = $env:SHR_SCRIPT_DIR
 if (-not $scriptDir) { $scriptDir = $PWD.Path }
-$reportFile = Join-Path $scriptDir "HealthReport_$(Get-Date -Format 'yyyyMMdd_HHmmss').txt"
-$htmlReportFile = Join-Path $scriptDir "HealthReport_$(Get-Date -Format 'yyyyMMdd_HHmmss').html"
+$reportStamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+$reportFile = Join-Path $scriptDir "HealthReport_$reportStamp.txt"
+$htmlReportFile = Join-Path $scriptDir "HealthReport_$reportStamp.html"
 $historyFile = Join-Path $scriptDir "HealthHistory.json"
 
 # ============================================================
@@ -46,6 +59,8 @@ $cliHtml = $false
 $cliSections = @()
 $cliMode = $false
 
+# All options arrive as one string, so split it before looking at them.
+$ScriptArgs = @(($ScriptArgs -join ' ') -split '\s+' | Where-Object { $_ })
 if ($ScriptArgs) {
     foreach ($arg in $ScriptArgs) {
         switch -Wildcard ($arg.ToLower()) {
@@ -153,6 +168,10 @@ if ($cliMode) {
             if ($global:sections.Contains($s)) {
                 $global:sections[$s].Enabled = $true
             }
+        }
+        if (-not ($global:sections.Values | Where-Object { $_.Enabled })) {
+            Write-Host "No known section in /sections. Use one or more of: $($global:sections.Keys -join ', ')" -ForegroundColor Yellow
+            exit
         }
     }
     if ($cliAll) {
@@ -678,7 +697,7 @@ function Run-SilentCollectors {
     # -- Sleep / DRIPS --
     try {
         $xmlPath = Join-Path $env:TEMP "SHR_sleepstudy_$([System.IO.Path]::GetRandomFileName()).xml"
-        $null = & powercfg /sleepstudy /output $xmlPath /xml /duration 7 2>&1
+        $null = & (Join-Path $env:SystemRoot 'System32\powercfg.exe') /sleepstudy /output $xmlPath /xml /duration 7 2>&1
         if (Test-Path $xmlPath) {
             $xmlSettings = New-Object System.Xml.XmlReaderSettings
             $xmlSettings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
@@ -1259,7 +1278,7 @@ $banner = @"
 Write-Both $banner -Color Cyan
 
 # Count enabled sections
-$global:enabledTotal = ($global:sections.Values | Where-Object { $_.Enabled }).Count
+$global:enabledTotal = @($global:sections.Values | Where-Object { $_.Enabled }).Count
 
 # Section dispatch table
 $sectionFunctions = [ordered]@{
@@ -1310,7 +1329,7 @@ Show-Trending -History $history
 $stopwatch.Stop()
 $elapsed = [math]::Round($stopwatch.Elapsed.TotalSeconds, 1)
 
-$enabledCount = ($global:sections.Values | Where-Object { $_.Enabled }).Count
+$enabledCount = @($global:sections.Values | Where-Object { $_.Enabled }).Count
 $footer = @"
 
 ========================================================
