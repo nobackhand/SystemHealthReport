@@ -82,8 +82,13 @@ if ($ScriptArgs) {
 # Helper Functions
 # ============================================================
 
+# The HTML page draws its own title, scorecard, recommendations and footer.
+# This is switched on only for the parts that should be copied from the console.
+$global:copyToHtml = $false
+
 function Write-Html {
     param([string]$Html)
+    if (-not $global:copyToHtml) { return }
     [void]$global:htmlContent.AppendLine($Html)
 }
 
@@ -113,7 +118,9 @@ function Write-Header {
     Write-Host ""
     [void]$global:report.AppendLine("")
     Write-Html "</details><details open><summary class=`"section-header`">$([System.Net.WebUtility]::HtmlEncode($Title))</summary>"
-    Write-Both "--- $Title $($line.Substring(0, [math]::Max(0, 58 - $Title.Length - 5)))" -Color Cyan
+    $titleLine = "--- $Title $($line.Substring(0, [math]::Max(0, 58 - $Title.Length - 5)))"
+    Write-Host $titleLine -ForegroundColor Cyan
+    [void]$global:report.AppendLine($titleLine)
 }
 
 function Write-KV {
@@ -134,6 +141,24 @@ function Write-KV {
     $escLabel = [System.Net.WebUtility]::HtmlEncode($padded)
     $escValue = [System.Net.WebUtility]::HtmlEncode($Value)
     Write-Html "<div class=`"kv`"><span class=`"label`">$escLabel</span><span class=`"value $cssClass`">$escValue</span></div>"
+}
+
+# Only administrators and the current account may open the file afterwards.
+function Protect-ReportFile {
+    param([string]$Path)
+    try {
+        $acl = Get-Acl $Path
+        $acl.SetAccessRuleProtection($true, $false)
+        # Accounts by number, because their names differ between display languages.
+        $admins = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+        foreach ($sid in $admins, $me) {
+            $acl.SetAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'Allow')))
+        }
+        Set-Acl $Path $acl -ErrorAction Stop
+    } catch {
+        Write-Host "  Note: the file could not be limited to your account: $Path" -ForegroundColor Yellow
+    }
 }
 
 function Get-ProgressBar {
@@ -568,10 +593,9 @@ function Run-Crashes {
             Write-Both "  Recent crashes:" -Color Gray
             $seen = @{}
             foreach ($evt in ($crashes | Select-Object -First 10)) {
-                $xml = [xml]$evt.ToXml()
-                $evtData = $xml.Event.EventData.Data
-                $appName = if ($evtData -and $evtData.Count -gt 0 -and $evtData[0].'#text') { $evtData[0].'#text' } else { "Unknown" }
-                $module = if ($evtData -and $evtData.Count -gt 3 -and $evtData[3].'#text') { $evtData[3].'#text' } else { "" }
+                $fields = @($evt.Properties | ForEach-Object { "$($_.Value)" })
+                $appName = if ($fields.Count -gt 0 -and $fields[0]) { $fields[0] } else { "Unknown" }
+                $module = if ($fields.Count -gt 3) { $fields[3] } else { "" }
                 $key = "$appName|$module"
                 if ($seen.ContainsKey($key)) { continue }
                 $seen[$key] = $true
@@ -587,9 +611,8 @@ function Run-Crashes {
             Write-Both "  Recent hangs:" -Color Gray
             $seen = @{}
             foreach ($evt in ($hangs | Select-Object -First 10)) {
-                $xml = [xml]$evt.ToXml()
-                $evtData = $xml.Event.EventData.Data
-                $appName = if ($evtData -and $evtData.Count -gt 0 -and $evtData[0].'#text') { $evtData[0].'#text' } else { "Unknown" }
+                $fields = @($evt.Properties | ForEach-Object { "$($_.Value)" })
+                $appName = if ($fields.Count -gt 0 -and $fields[0]) { $fields[0] } else { "Unknown" }
                 if ($seen.ContainsKey($appName)) { continue }
                 $seen[$appName] = $true
                 $date = $evt.TimeCreated.ToString("yyyy-MM-dd HH:mm")
@@ -1271,7 +1294,7 @@ function Generate-HtmlReport {
   details > div:first-of-type { padding-top: 8px; }
   details > div:last-child { padding-bottom: 8px; }
   .line { padding: 1px 16px; white-space: pre-wrap; word-break: break-word; }
-  .kv { padding: 1px 16px; }
+  .kv { padding: 1px 16px; white-space: pre-wrap; word-break: break-word; }
   .kv .label { color: var(--text-dim); }
   .kv .value { }
   .green { color: #22c55e; } .red { color: #ef4444; } .yellow { color: #eab308; }
@@ -1290,7 +1313,7 @@ function Generate-HtmlReport {
   .sc-name { width: 110px; color: var(--text-dim); font-size: 12px; }
   .sc-val { width: 100px; font-size: 12px; font-weight: bold; }
   .sc-bar { flex: 1; height: 8px; background: rgba(255,255,255,0.05); border-radius: 4px; overflow: hidden; margin: 0 12px; }
-  .sc-fill { height: 100%; border-radius: 4px; transition: width 0.3s; }
+  .sc-fill { display: block; height: 100%; border-radius: 4px; transition: width 0.3s; }
   .sc-status { width: 50px; font-size: 11px; font-weight: bold; text-align: right; }
 </style>
 </head>
@@ -1301,6 +1324,7 @@ function Generate-HtmlReport {
     <div class="date">Generated: $reportDateStr</div>
     <div class="grade-badge" style="background: $gradeColor;">$Grade</div>
     <div class="grade-score">Score: $ScoreText</div>
+    <div class="date">Before you share this report, read it. It names this computer, its hardware, drives and network adapters, and programs that crashed.</div>
   </div>
 
   <div class="scorecard">
@@ -1318,7 +1342,7 @@ function Generate-HtmlReport {
 "@ })
 
   <div class="footer">
-    $SectionCount sections completed in $ElapsedSec seconds<br>
+    $SectionCount section(s) completed in $ElapsedSec seconds<br>
     $(if ($timingsHtml) { "Section timings: $timingsHtml" })
   </div>
 </div>
@@ -1365,6 +1389,7 @@ $sectionFunctions = [ordered]@{
 }
 
 # Run selected sections with progress and timing
+$global:copyToHtml = $true
 foreach ($key in $sectionFunctions.Keys) {
     if (-not (IsEnabled $key)) { continue }
     $global:sectionIndex++
@@ -1381,6 +1406,8 @@ foreach ($key in $sectionFunctions.Keys) {
     Write-Host "  (completed in ${elapsed}s)" -ForegroundColor DarkGray
 }
 
+$global:copyToHtml = $false
+
 # Run silent data collectors for scorecard (sleep, updates, GPU, battery)
 Run-SilentCollectors
 
@@ -1396,7 +1423,9 @@ Show-Recommendations
 
 # Historical trending
 $history = @(Save-History -Grade $healthGrade)
+$global:copyToHtml = $true
 Show-Trending -History $history
+$global:copyToHtml = $false
 
 # Footer
 $stopwatch.Stop()
@@ -1406,8 +1435,10 @@ $enabledCount = @($global:sections.Values | Where-Object { $_.Enabled }).Count
 $footer = @"
 
 ========================================================
-  $enabledCount sections completed in $elapsed seconds
-  Saved to: $reportFile
+  $enabledCount section(s) completed in $elapsed seconds
+
+  Before you share this report, read it. It names this computer, its
+  hardware, drives and network adapters, and programs that crashed.
 ========================================================
 "@
 Write-Both $footer -Color Cyan
@@ -1415,17 +1446,8 @@ Write-Both $footer -Color Cyan
 # Save text report
 try {
     $global:report.ToString() | Set-Content -Path $reportFile -Encoding UTF8
-    # Restrict report file to current user + admins only
-    try {
-        $acl = Get-Acl $reportFile
-        $acl.SetAccessRuleProtection($true, $false)
-        $adminRule = New-Object System.Security.AccessControl.FileSystemAccessRule("BUILTIN\Administrators","FullControl","Allow")
-        $userRule = New-Object System.Security.AccessControl.FileSystemAccessRule($env:USERNAME,"FullControl","Allow")
-        $acl.SetAccessRule($adminRule)
-        $acl.SetAccessRule($userRule)
-        Set-Acl $reportFile $acl
-    } catch {}
-    Write-Host "  Report file saved successfully." -ForegroundColor Green
+    Protect-ReportFile $reportFile
+    Write-Host "  Text report saved: $reportFile" -ForegroundColor Green
 } catch {
     Write-Host "  WARNING: Could not save report file: $_" -ForegroundColor Red
 }
@@ -1434,15 +1456,7 @@ try {
 try {
     $htmlOutput = Generate-HtmlReport -Grade $healthGrade -ScoreText $healthScoreText -ElapsedSec $elapsed -SectionCount $enabledCount
     $htmlOutput | Set-Content -Path $htmlReportFile -Encoding UTF8
-    try {
-        $acl = Get-Acl $htmlReportFile
-        $acl.SetAccessRuleProtection($true, $false)
-        $adminRule = New-Object System.Security.AccessControl.FileSystemAccessRule("BUILTIN\Administrators","FullControl","Allow")
-        $userRule = New-Object System.Security.AccessControl.FileSystemAccessRule($env:USERNAME,"FullControl","Allow")
-        $acl.SetAccessRule($adminRule)
-        $acl.SetAccessRule($userRule)
-        Set-Acl $htmlReportFile $acl
-    } catch {}
+    Protect-ReportFile $htmlReportFile
     Write-Host "  HTML report saved: $htmlReportFile" -ForegroundColor Green
 } catch {
     Write-Host "  WARNING: Could not save HTML report: $_" -ForegroundColor Red
